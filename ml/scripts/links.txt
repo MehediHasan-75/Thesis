@@ -1,0 +1,27 @@
+azan,https://www.youtube.com/watch?v=IL0E9vVnqL8,Baitul Mokarram
+azan,https://www.youtube.com/watch?v=v1jKlla4PBo,Fajr azan Bangladesh
+azan,https://www.youtube.com/watch?v=IcACvlIDhyE,Taheri
+azan,https://www.youtube.com/watch?v=l6-K6uJvAtg,Tangail
+azan,https://www.youtube.com/watch?v=XgojBUP6w6w,Radio
+azan,https://www.youtube.com/watch?v=qKo8fNxgiRs,NA
+azan,https://www.youtube.com/watch?v=HXQxpeljyaI&list=PLKiuG_Q31IJQBoWxhopKbIVf0AV9GR2xh,Fazar
+azan,https://www.youtube.com/watch?v=X5DH9uObRks&list=PLKiuG_Q31IJQBoWxhopKbIVf0AV9GR2xh&index=2,Duhar
+azan,https://www.youtube.com/watch?v=lN1ejZWt8dg&list=PLKiuG_Q31IJQBoWxhopKbIVf0AV9GR2xh&index=3,Asr
+azan,https://www.youtube.com/watch?v=N8WHc-AqHXY&list=PLKiuG_Q31IJQBoWxhopKbIVf0AV9GR2xh&index=4,Magrib
+azan,https://www.youtube.com/watch?v=9Bj8G_1tOEU&list=PLKiuG_Q31IJQBoWxhopKbIVf0AV9GR2xh&index=5,Isha
+azan,https://www.youtube.com/watch?v=pVi8UTeKAso,NA
+azan,https://www.youtube.com/watch?v=O6dix8TOQKI,
+azan,https://www.youtube.com/shorts/6JLiuZ1VnEY,
+azan,https://www.youtube.com/shorts/V0WZVN76GJ8,
+azan,https://www.youtube.com/shorts/7uenuxh1m-A,
+azan,https://www.youtube.com/shorts/qgL-OJpw958,
+azan,https://www.youtube.com/watch?v=6sPF2d-VBgs,
+azan,https://www.youtube.com/watch?v=skXrksc1XbU,
+azan,https://www.youtube.com/watch?v=Uk6DhYRjeJA,
+azan,https://www.youtube.com/shorts/cwfF1XSRMPE,
+azan,https://www.youtube.com/watch?v=eREimcJnQd0,
+azan,https://www.youtube.com/watch?v=ChqBpdGN5kI,
+azan,https://www.youtube.com/watch?v=zVN5-BtG-iA,
+azan,https://www.youtube.com/watch?v=ujx6lTeNV1M,
+azan,https://www.youtube.com/watch?v=4IvBIldXMqs,
+azan,https://www.youtube.com/watch?v=HZSayAgCsJc,

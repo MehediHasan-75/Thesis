@@ -1,0 +1,2766 @@
+myVoices = []
+import os
+import librosa
+import numpy as np
+from pathlib import Path
+import warnings
+warnings.filterwarnings('ignore')
+
+# Get to project root
+processed_folder = Path('ml_data/processed')
+
+myVoices = []
+failed_files = []
+
+print("Loading audio dataset...")
+print(f"Source: {processed_folder}\n")
+
+for category_folder in sorted(processed_folder.iterdir()):
+    if category_folder.is_dir():
+        category = category_folder.name
+        audio_files = list(category_folder.glob('*.wav'))
+        
+        print(f"Loading {category:20s}: {len(audio_files):4d} files", end=" ... ")
+        
+        success_count = 0
+        for audio_path in audio_files:
+            try:
+                # Load audio with librosa (sr=None keeps original sample rate)
+                waveform, sample_rate = librosa.load(str(audio_path), sr=None)
+                myVoices.append({
+                    'path': str(audio_path),
+                    'filename': audio_path.name,
+                    'waveform': waveform,
+                    'sample_rate': sample_rate,
+                    'category': category,
+                    'duration': len(waveform) / sample_rate
+                })
+                success_count += 1
+            except Exception as e:
+                failed_files.append((category, audio_path.name, str(e)))
+        
+        print(f"✓ {success_count}")
+
+print(f"\n{'='*60}")
+print(f"DATASET SUMMARY")
+print(f"{'='*60}")
+print(f"Total files loaded: {len(myVoices)}")
+
+if failed_files:
+    print(f"Failed to load: {len(failed_files)} files")
+    for cat, fname, error in failed_files[:5]:  # Show first 5 errors
+        print(f"  - {cat}/{fname}: {error}")
+
+# Show distribution
+from collections import Counter
+print(f"\nCategory Distribution:")
+for cat, count in sorted(Counter([v['category'] for v in myVoices]).items()):
+    print(f"  {cat:20s}: {count:3d} files")
+
+# Show sample rate info
+print(f"\nSample Rate Distribution:")
+sample_rates = Counter([v['sample_rate'] for v in myVoices])
+for sr, count in sorted(sample_rates.items()):
+    print(f"  {sr:6d} Hz: {count:4d} files")
+
+# Duration statistics
+total_duration = sum(v['duration'] for v in myVoices)
+avg_duration = total_duration / len(myVoices) if myVoices else 0
+print(f"\nDuration Statistics:")
+print(f"  Total: {total_duration/60:.2f} minutes")
+print(f"  Average per file: {avg_duration:.2f} seconds")
+
+import pandas as pd
+
+# Create a list to hold the data for the DataFrame
+df_data = []
+
+# Iterate through the myVoices list which already contains the category
+for audio_item in myVoices:
+    audio_path = audio_item['path']
+    waveform = audio_item['waveform']
+    sample_rate = audio_item['sample_rate']
+    category = audio_item['category'] # Get the category assigned during loading
+
+    df_data.append({
+        'audio_path': audio_path,
+        'waveform': waveform,
+        'sample_rate': sample_rate,
+        'category': category
+    })
+
+# Create the pandas DataFrame
+myVoices_df = pd.DataFrame(df_data)
+
+# Display the first few rows of the DataFrame
+display(myVoices_df.head())
+
+# Display the value counts for the 'category' column
+print("\nCategory distribution:")
+display(myVoices_df['category'].value_counts())
+
+import pandas as pd
+
+# Assuming myVoices_df is your original DataFrame with a 'category' column
+
+if 'myVoices_df' in globals() and not myVoices_df.empty:
+    # Find the minimum number of samples across all categories
+    min_samples = myVoices_df['category'].value_counts().min()
+
+    # Create an empty list to store the sampled dataframes
+    balanced_df_list = []
+
+    # Group by category and sample 'min_samples' from each group
+    for category_name, group_df in myVoices_df.groupby('category'):
+        # Use .sample() to randomly select 'min_samples' from the current category's dataframe
+        sampled_group = group_df.sample(n=min_samples, random_state=42) # random_state for reproducibility
+        balanced_df_list.append(sampled_group)
+
+    # Concatenate the sampled dataframes back into a single dataframe
+    balanced_myVoices_df = pd.concat(balanced_df_list).sample(frac=1, random_state=42).reset_index(drop=True) # Shuffle the final dataframe
+    # Display the head and the new category distribution of the balanced DataFrame
+    print("Balanced DataFrame Head:")
+    display(balanced_myVoices_df.head())
+
+    print("\nBalanced Category Distribution:")
+    display(balanced_myVoices_df['category'].value_counts())
+
+    print(f"\nOriginal number of samples: {len(myVoices_df)}")
+    print(f"Number of samples in the balanced DataFrame: {len(balanced_myVoices_df)}")
+
+else:
+    print("The 'myVoices_df' DataFrame is not available or is empty. Cannot create a balanced DataFrame.")
+
+# Calculate audio durations in seconds and extract sample rates
+audio_durations = []
+audio_sample_rates = []
+
+for item in myVoices:
+    waveform = item['waveform']
+    sample_rate = item['sample_rate']
+
+    # Duration = number of samples / sample rate
+    duration = waveform.shape[-1] / sample_rate # Assuming waveform is [channels, samples] or [samples]
+    audio_durations.append(duration)
+    audio_sample_rates.append(sample_rate)
+
+# Print the first 10 audio durations and sample rates
+print("First 10 Audio Durations (seconds):", audio_durations[:10])
+print("First 10 Audio Sample Rates:", audio_sample_rates[:10])
+
+import torchaudio.transforms as T
+import torch
+import numpy as np
+import pandas as pd
+
+def extract_mfcc_features(waveform, sample_rate, n_mfcc=40, n_fft=400, hop_length=160, max_padding=176400):
+    """
+    Extracts MFCC features from an audio waveform.
+
+    Args:
+        waveform (numpy.ndarray or torch.Tensor): The audio waveform.
+        sample_rate (int): The sample rate of the waveform.
+        n_mfcc (int): Number of MFCC coefficients to retain.
+        n_fft (int): Size of the FFT window.
+        hop_length (int): Number of samples between successive frames.
+        max_padding (int): Maximum length to pad or truncate the waveform to.
+
+    Returns:
+        torch.Tensor: The MFCC features.
+    """
+    # Convert numpy array to torch tensor if needed
+    if isinstance(waveform, np.ndarray):
+        waveform = torch.from_numpy(waveform).float()
+    
+    # Ensure waveform is 2D: (channels, samples)
+    if waveform.ndim == 1:
+        waveform = waveform.unsqueeze(0)
+    
+    # Ensure waveform is mono if it has multiple channels
+    if waveform.shape[0] > 1:
+        waveform = torch.mean(waveform, dim=0, keepdim=True)
+    
+    # Resample if sample rate is not 16000
+    if sample_rate != 16000:
+        resampler = T.Resample(orig_freq=sample_rate, new_freq=16000)
+        waveform = resampler(waveform)
+        sample_rate = 16000
+
+    # Pad or truncate the waveform to a fixed length
+    if waveform.shape[-1] < max_padding:
+        padding = max_padding - waveform.shape[-1]
+        waveform = torch.nn.functional.pad(waveform, (0, padding))
+    elif waveform.shape[-1] > max_padding:
+        waveform = waveform[..., :max_padding]
+
+    # Ensure waveform is mono if it has multiple channels
+    if waveform.ndim > 1 and waveform.shape[0] > 1:
+        waveform = torch.mean(waveform, dim=0, keepdim=True)
+
+    mfcc_transform = T.MFCC(
+        sample_rate=sample_rate,
+        n_mfcc=n_mfcc,
+        melkwargs={
+            "n_fft": n_fft,
+            "hop_length": hop_length,
+            "n_mels": 128,
+            "f_min": 0,
+            "f_max": sample_rate / 2,
+        },
+    )
+    mfcc_features = mfcc_transform(waveform)
+    return mfcc_features.squeeze(0)
+
+
+# List to store extracted features and labels
+extracted_features = []
+
+# Iterate through the myVoices list and extract features
+for audio_item in myVoices:
+    try:
+        waveform = audio_item['waveform']
+        sample_rate = audio_item['sample_rate']
+        category = audio_item['category']
+
+        # Extract MFCC features
+        features = extract_mfcc_features(waveform, sample_rate)
+
+        # Append features and category to the list
+        extracted_features.append({
+            'features': features,
+            'category': category
+        })
+    except Exception as e:
+        print(f"Could not extract features for {audio_item.get('path', 'an audio file')}: {e}")
+        continue
+
+# Optional: Create a DataFrame from the extracted features and labels
+extracted_features_df = pd.DataFrame(extracted_features)
+
+# Display the first few rows of the DataFrame and its shape
+display(extracted_features_df.head())
+print(f"\nShape of the extracted features DataFrame: {extracted_features_df.shape}")
+
+
+from sklearn.model_selection import train_test_split
+from collections import Counter
+import numpy as np
+import pandas as pd
+
+# ========================================
+# STEP 1: SHUFFLE ORIGINAL DATA
+# ========================================
+extracted_features_df_shuffled = extracted_features_df.sample(
+    frac=1.0, 
+    random_state=42
+).reset_index(drop=True)
+
+print("✓ Data shuffled")
+print(f"Original class distribution:")
+print(extracted_features_df_shuffled['category'].value_counts())
+
+
+# ========================================
+# STEP 2: EXTRACT FEATURES AND LABELS
+# ========================================
+X = extracted_features_df_shuffled['features']
+y = extracted_features_df_shuffled['category']
+
+# Convert list of tensors to NumPy array
+if all(item.shape == X.iloc[0].shape for item in X):
+    X = torch.stack(list(X)).numpy()
+else:
+    raise ValueError("Feature tensor shapes are inconsistent, cannot stack.")
+
+
+# ========================================
+# STEP 3: FIRST SPLIT - TRAIN vs REST
+# ========================================
+# Split BEFORE any balancing (keep original proportions)
+X_train_raw, X_temp, y_train_raw, y_temp = train_test_split(
+    X, y, 
+    test_size=0.2, 
+    random_state=42, 
+    stratify=y  # Keep original proportions
+)
+
+print(f"\n✓ First split done")
+print(f"Train (raw): {len(X_train_raw)} samples")
+print(f"Temp: {len(X_temp)} samples")
+
+
+# ========================================
+# STEP 4: SECOND SPLIT - VAL vs TEST
+# ========================================
+X_val, X_test, y_val, y_test = train_test_split(
+    X_temp, y_temp, 
+    test_size=0.5, 
+    random_state=42, 
+    stratify=y_temp
+)
+
+print(f"\n✓ Second split done")
+print(f"Validation: {len(X_val)} samples (ORIGINAL)")
+print(f"Test: {len(X_test)} samples (ORIGINAL)")
+
+
+# ========================================
+# STEP 5: BALANCE TRAINING SET ONLY
+# ========================================
+print(f"\nTraining set BEFORE balancing:")
+print(pd.Series(y_train_raw).value_counts())
+
+# Find minimum class count
+class_counts = Counter(y_train_raw)
+min_samples = min(class_counts.values())
+
+# Undersample each class to min_samples
+balanced_indices = []
+for class_label in class_counts.keys():
+    class_indices = np.where(y_train_raw == class_label)[0]
+    sampled_indices = np.random.choice(
+        class_indices, 
+        size=min_samples, 
+        replace=False
+    )
+    balanced_indices.extend(sampled_indices)
+
+# Shuffle balanced indices
+np.random.shuffle(balanced_indices)
+
+# Create balanced training set
+X_train = X_train_raw[balanced_indices]
+y_train = y_train_raw.iloc[balanced_indices].reset_index(drop=True)
+
+print(f"\nTraining set AFTER undersampling:")
+print(pd.Series(y_train).value_counts())
+
+
+# ========================================
+# STEP 6: VERIFY FINAL SPLITS
+# ========================================
+print("\n" + "="*60)
+print("FINAL DATASET SPLITS")
+print("="*60)
+print(f"Training set:   {X_train.shape[0]} samples (BALANCED)")
+print(f"Validation set: {X_val.shape[0]} samples (ORIGINAL)")
+print(f"Test set:       {X_test.shape[0]} samples (ORIGINAL)")
+print("="*60)
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+import torchvision.models as models
+
+
+# ============================================================================
+# RESNET MODEL
+# ============================================================================
+
+
+import torch
+import torch.nn as nn
+
+
+class AudioResNet(nn.Module):
+    def __init__(self, input_dim, num_classes, depth=18):
+        super(AudioResNet, self).__init__()
+        
+        # Initial Conv1d layer
+        self.conv1 = nn.Conv1d(input_dim, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        self.bn1 = nn.BatchNorm1d(64)
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.MaxPool1d(kernel_size=3, stride=2, padding=1)
+        
+        # ResNet-like blocks (simplified 1D version)
+        if depth == 18:
+            num_blocks = [2, 2, 2, 2]
+        elif depth == 34:
+            num_blocks = [3, 4, 6, 3]
+        else:  # depth == 50
+            num_blocks = [3, 4, 6, 3]
+        
+        self.layer1 = self._make_layer(64, 64, num_blocks[0], stride=1)
+        self.layer2 = self._make_layer(64, 128, num_blocks[1], stride=2)
+        self.layer3 = self._make_layer(128, 256, num_blocks[2], stride=2)
+        self.layer4 = self._make_layer(256, 512, num_blocks[3], stride=2)
+        
+        # Global Average Pooling
+        self.avgpool = nn.AdaptiveAvgPool1d(1)
+        
+        # Classification head
+        self.fc = nn.Linear(512, num_classes)
+    
+    def _make_layer(self, in_channels, out_channels, num_blocks, stride=1):
+        """Create a residual block layer"""
+        layers = []
+        
+        # First block with possible downsampling
+        layers.append(nn.Conv1d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1, bias=False))
+        layers.append(nn.BatchNorm1d(out_channels))
+        layers.append(nn.ReLU(inplace=True))
+        
+        # Remaining blocks
+        for _ in range(num_blocks - 1):
+            layers.append(nn.Conv1d(out_channels, out_channels, kernel_size=3, stride=1, padding=1, bias=False))
+            layers.append(nn.BatchNorm1d(out_channels))
+            layers.append(nn.ReLU(inplace=True))
+        
+        return nn.Sequential(*layers)
+    
+    def forward(self, x):
+        # Input shape: (batch_size, sequence_length, input_dim)
+        x = x.transpose(1, 2)  # (batch_size, input_dim, sequence_length)
+        
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+        
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+        
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        output = self.fc(x)
+        
+        return output
+
+
+
+# ============================================================================
+# EFFICIENTNET MODEL
+# ============================================================================
+
+import torch
+import torch.nn as nn
+
+
+class AudioEfficientNet(nn.Module):
+    def __init__(self, input_dim, num_classes, version='b0'):
+        super(AudioEfficientNet, self).__init__()
+        
+        # Initial feature extraction
+        self.features = nn.Sequential(
+            nn.Conv1d(input_dim, 32, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm1d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(kernel_size=3, stride=2, padding=1)
+        )
+        
+        # MBConv-like blocks (Mobile Inverted Bottleneck)
+        self.mbconv1 = self._make_mbconv_block(32, 16, 1, expand_ratio=1)
+        self.mbconv2 = self._make_mbconv_block(16, 24, 2, expand_ratio=6)
+        self.mbconv3 = self._make_mbconv_block(24, 40, 2, expand_ratio=6)
+        self.mbconv4 = self._make_mbconv_block(40, 80, 2, expand_ratio=6)
+        self.mbconv5 = self._make_mbconv_block(80, 112, 1, expand_ratio=6)
+        self.mbconv6 = self._make_mbconv_block(112, 192, 2, expand_ratio=6)
+        self.mbconv7 = self._make_mbconv_block(192, 320, 1, expand_ratio=6)
+        
+        # Final layers
+        self.final_conv = nn.Sequential(
+            nn.Conv1d(320, 1280, kernel_size=1, bias=False),
+            nn.BatchNorm1d(1280),
+            nn.ReLU(inplace=True)
+        )
+        
+        # Global Average Pooling
+        self.avgpool = nn.AdaptiveAvgPool1d(1)
+        
+        # Classification head
+        self.fc = nn.Linear(1280, num_classes)
+        self.dropout = nn.Dropout(0.2)
+    
+    def _make_mbconv_block(self, in_channels, out_channels, stride, expand_ratio):
+        """Mobile Inverted Bottleneck block"""
+        hidden_dim = int(round(in_channels * expand_ratio))
+        layers = []
+        
+        # Expansion phase
+        if expand_ratio != 1:
+            layers.append(nn.Conv1d(in_channels, hidden_dim, 1, bias=False))
+            layers.append(nn.BatchNorm1d(hidden_dim))
+            layers.append(nn.ReLU(inplace=True))
+        
+        # Depthwise convolution
+        layers.append(nn.Conv1d(hidden_dim, hidden_dim, 3, stride=stride, padding=1, groups=hidden_dim, bias=False))
+        layers.append(nn.BatchNorm1d(hidden_dim))
+        layers.append(nn.ReLU(inplace=True))
+        
+        # Projection phase
+        layers.append(nn.Conv1d(hidden_dim, out_channels, 1, bias=False))
+        layers.append(nn.BatchNorm1d(out_channels))
+        
+        return nn.Sequential(*layers)
+    
+    def forward(self, x):
+        # Input shape: (batch_size, sequence_length, input_dim)
+        x = x.transpose(1, 2)  # (batch_size, input_dim, sequence_length)
+        
+        x = self.features(x)
+        
+        x = self.mbconv1(x)
+        x = self.mbconv2(x)
+        x = self.mbconv3(x)
+        x = self.mbconv4(x)
+        x = self.mbconv5(x)
+        x = self.mbconv6(x)
+        x = self.mbconv7(x)
+        
+        x = self.final_conv(x)
+        
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        
+        x = self.dropout(x)
+        output = self.fc(x)
+        
+        return output
+
+
+
+# ============================================================================
+# VIT MODEL
+# ============================================================================
+
+class AudioViT(nn.Module):
+    def __init__(self, input_dim, num_classes):
+        super(AudioViT, self).__init__()
+        
+        # Patch embedding
+        self.patch_size = 16
+        self.embed_dim = 768
+        
+        self.patch_embed = nn.Conv1d(input_dim, self.embed_dim, kernel_size=self.patch_size, stride=self.patch_size)
+        
+        # Positional embedding
+        self.cls_token = nn.Parameter(torch.randn(1, 1, self.embed_dim))
+        self.pos_embed = nn.Parameter(torch.randn(1, 1 + 512, self.embed_dim))
+        
+        # Transformer encoder
+        encoder_layer = nn.TransformerEncoderLayer(d_model=self.embed_dim, nhead=12, dim_feedforward=3072, 
+                                                    dropout=0.1, batch_first=True)
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=12)
+        
+        # Classification head
+        self.fc = nn.Linear(self.embed_dim, num_classes)
+    
+    def forward(self, x):
+        x = x.transpose(1, 2)
+        
+        # Patch embedding
+        x = self.patch_embed(x)
+        x = x.transpose(1, 2)
+        
+        # Add class token
+        cls_tokens = self.cls_token.expand(x.size(0), -1, -1)
+        x = torch.cat((cls_tokens, x), dim=1)
+        
+        # Add positional embedding
+        x = x + self.pos_embed[:, :x.size(1), :]
+        
+        # Transformer encoder
+        x = self.transformer_encoder(x)
+        
+        # Classification from class token
+        x = x[:, 0, :]
+        output = self.fc(x)
+        return output
+
+
+# ============================================================================
+# YOLO MODEL
+# ============================================================================
+
+class AudioYOLO(nn.Module):
+    def __init__(self, input_dim, num_classes):
+        super(AudioYOLO, self).__init__()
+        
+        self.backbone = nn.Sequential(
+            nn.Conv1d(input_dim, 32, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm1d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(2),
+            
+            nn.Conv1d(32, 64, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm1d(64),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(2),
+            
+            nn.Conv1d(64, 128, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm1d(128),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(2),
+            
+            nn.Conv1d(128, 256, kernel_size=3, stride=1, padding=1),
+            nn.BatchNorm1d(256),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(2),
+        )
+        
+        self.avgpool = nn.AdaptiveAvgPool1d(1)
+        
+        self.fc = nn.Linear(256, num_classes)
+        self.dropout = nn.Dropout(0.3)
+    
+    def forward(self, x):
+        x = x.transpose(1, 2)
+        
+        x = self.backbone(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        
+        x = self.dropout(x)
+        output = self.fc(x)
+        return output
+
+# Setup DataLoaders for all models
+train_dataset_resnet = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_resnet = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_resnet = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+train_dataset_efficientnet = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_efficientnet = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_efficientnet = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+train_dataset_vit = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_vit = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_vit = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+train_dataset_yolo = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_yolo = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_yolo = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+batch_size = 32
+
+# ResNet DataLoaders
+train_loader_resnet = DataLoader(train_dataset_resnet, batch_size=batch_size, shuffle=True)
+val_loader_resnet = DataLoader(val_dataset_resnet, batch_size=batch_size, shuffle=False)
+test_loader_resnet = DataLoader(test_dataset_resnet, batch_size=batch_size, shuffle=False)
+
+# EfficientNet DataLoaders
+train_loader_efficientnet = DataLoader(train_dataset_efficientnet, batch_size=batch_size, shuffle=True)
+val_loader_efficientnet = DataLoader(val_dataset_efficientnet, batch_size=batch_size, shuffle=False)
+test_loader_efficientnet = DataLoader(test_dataset_efficientnet, batch_size=batch_size, shuffle=False)
+
+# ViT DataLoaders
+train_loader_vit = DataLoader(train_dataset_vit, batch_size=batch_size, shuffle=True)
+val_loader_vit = DataLoader(val_dataset_vit, batch_size=batch_size, shuffle=False)
+test_loader_vit = DataLoader(test_dataset_vit, batch_size=batch_size, shuffle=False)
+
+# YOLO DataLoaders
+train_loader_yolo = DataLoader(train_dataset_yolo, batch_size=batch_size, shuffle=True)
+val_loader_yolo = DataLoader(val_dataset_yolo, batch_size=batch_size, shuffle=False)
+test_loader_yolo = DataLoader(test_dataset_yolo, batch_size=batch_size, shuffle=False)
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+input_dim = X_train_rnn.shape[2]
+num_classes = len(y_train.unique())
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+# ============================================================================
+# RESNET TRAINING
+# ============================================================================
+
+resnet_model = AudioResNet(input_dim=input_dim, num_classes=num_classes, depth=18).to(device)
+
+criterion_resnet = nn.CrossEntropyLoss()
+optimizer_resnet = optim.Adam(resnet_model.parameters(), lr=0.001)
+
+num_epochs = 20
+train_losses_resnet = []
+val_losses_resnet = []
+val_accuracies_resnet = []
+
+print("Starting ResNet model training...")
+for epoch in range(num_epochs):
+    resnet_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_resnet:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_resnet.zero_grad()
+        outputs = resnet_model(inputs)
+        loss = criterion_resnet(outputs, labels)
+        loss.backward()
+        optimizer_resnet.step()
+        running_loss += loss.item() * inputs.size(0)
+    
+    epoch_loss = running_loss / len(train_dataset_resnet)
+    train_losses_resnet.append(epoch_loss)
+    
+    resnet_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_resnet:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = resnet_model(inputs)
+            loss = criterion_resnet(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+    
+    epoch_val_loss = running_val_loss / len(val_dataset_resnet)
+    val_losses_resnet.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_resnet.append(epoch_val_accuracy)
+    
+    print(f"Epoch {epoch+1}/{num_epochs}, ResNet Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished ResNet Training\n")
+
+# ResNet Evaluation
+resnet_model.eval()
+all_predictions_resnet = []
+all_true_labels_resnet = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_resnet:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = resnet_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_resnet.extend(predicted.tolist())
+        all_true_labels_resnet.extend(labels.tolist())
+
+accuracy_resnet = accuracy_score(all_true_labels_resnet, all_predictions_resnet)
+precision_resnet = precision_score(all_true_labels_resnet, all_predictions_resnet, average='weighted')
+recall_resnet = recall_score(all_true_labels_resnet, all_predictions_resnet, average='weighted')
+f1_resnet = f1_score(all_true_labels_resnet, all_predictions_resnet, average='weighted')
+
+cm_resnet = confusion_matrix(all_true_labels_resnet, all_predictions_resnet)
+per_class_accuracy_resnet = cm_resnet.diagonal() / cm_resnet.sum(axis=1)
+
+print("ResNet Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_resnet:.4f}")
+print(f"Precision: {precision_resnet:.4f}")
+print(f"Recall: {recall_resnet:.4f}")
+print(f"F1-score: {f1_resnet:.4f}\n")
+
+print("ResNet Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_resnet[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_resnet):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_resnet, all_predictions_resnet, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_resnet, all_predictions_resnet))
+
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_resnet, annot=True, fmt='d', cmap='Blues', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('ResNet Confusion Matrix')
+    plt.show()
+
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_resnet, color='skyblue', edgecolor='navy')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('ResNet Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_resnet)), per_class_accuracy_resnet, color='skyblue', edgecolor='navy')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('ResNet Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+# ============================================================================
+# EFFICIENTNET TRAINING
+# ============================================================================
+
+efficientnet_model = AudioEfficientNet(input_dim=input_dim, num_classes=num_classes, version='b0').to(device)
+
+criterion_efficientnet = nn.CrossEntropyLoss()
+optimizer_efficientnet = optim.Adam(efficientnet_model.parameters(), lr=0.001)
+
+train_losses_efficientnet = []
+val_losses_efficientnet = []
+val_accuracies_efficientnet = []
+
+print("Starting EfficientNet model training...")
+for epoch in range(num_epochs):
+    efficientnet_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_efficientnet:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_efficientnet.zero_grad()
+        outputs = efficientnet_model(inputs)
+        loss = criterion_efficientnet(outputs, labels)
+        loss.backward()
+        optimizer_efficientnet.step()
+        running_loss += loss.item() * inputs.size(0)
+    
+    epoch_loss = running_loss / len(train_dataset_efficientnet)
+    train_losses_efficientnet.append(epoch_loss)
+    
+    efficientnet_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_efficientnet:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = efficientnet_model(inputs)
+            loss = criterion_efficientnet(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+    
+    epoch_val_loss = running_val_loss / len(val_dataset_efficientnet)
+    val_losses_efficientnet.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_efficientnet.append(epoch_val_accuracy)
+    
+    print(f"Epoch {epoch+1}/{num_epochs}, EfficientNet Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished EfficientNet Training\n")
+
+# EfficientNet Evaluation
+efficientnet_model.eval()
+all_predictions_efficientnet = []
+all_true_labels_efficientnet = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_efficientnet:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = efficientnet_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_efficientnet.extend(predicted.tolist())
+        all_true_labels_efficientnet.extend(labels.tolist())
+
+accuracy_efficientnet = accuracy_score(all_true_labels_efficientnet, all_predictions_efficientnet)
+precision_efficientnet = precision_score(all_true_labels_efficientnet, all_predictions_efficientnet, average='weighted')
+recall_efficientnet = recall_score(all_true_labels_efficientnet, all_predictions_efficientnet, average='weighted')
+f1_efficientnet = f1_score(all_true_labels_efficientnet, all_predictions_efficientnet, average='weighted')
+
+cm_efficientnet = confusion_matrix(all_true_labels_efficientnet, all_predictions_efficientnet)
+per_class_accuracy_efficientnet = cm_efficientnet.diagonal() / cm_efficientnet.sum(axis=1)
+
+print("EfficientNet Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_efficientnet:.4f}")
+print(f"Precision: {precision_efficientnet:.4f}")
+print(f"Recall: {recall_efficientnet:.4f}")
+print(f"F1-score: {f1_efficientnet:.4f}\n")
+
+print("EfficientNet Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_efficientnet[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_efficientnet):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_efficientnet, all_predictions_efficientnet, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_efficientnet, all_predictions_efficientnet))
+
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_efficientnet, annot=True, fmt='d', cmap='Greens', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('EfficientNet Confusion Matrix')
+    plt.show()
+
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_efficientnet, color='lightgreen', edgecolor='darkgreen')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('EfficientNet Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_efficientnet)), per_class_accuracy_efficientnet, color='lightgreen', edgecolor='darkgreen')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('EfficientNet Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+# ============================================================================
+# VIT TRAINING
+# ============================================================================
+
+vit_model = AudioViT(input_dim=input_dim, num_classes=num_classes).to(device)
+
+criterion_vit = nn.CrossEntropyLoss()
+optimizer_vit = optim.Adam(vit_model.parameters(), lr=0.001)
+
+train_losses_vit = []
+val_losses_vit = []
+val_accuracies_vit = []
+
+print("Starting ViT model training...")
+for epoch in range(num_epochs):
+    vit_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_vit:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_vit.zero_grad()
+        outputs = vit_model(inputs)
+        loss = criterion_vit(outputs, labels)
+        loss.backward()
+        optimizer_vit.step()
+        running_loss += loss.item() * inputs.size(0)
+    
+    epoch_loss = running_loss / len(train_dataset_vit)
+    train_losses_vit.append(epoch_loss)
+    
+    vit_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_vit:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = vit_model(inputs)
+            loss = criterion_vit(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+    
+    epoch_val_loss = running_val_loss / len(val_dataset_vit)
+    val_losses_vit.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_vit.append(epoch_val_accuracy)
+    
+    print(f"Epoch {epoch+1}/{num_epochs}, ViT Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished ViT Training\n")
+
+# ViT Evaluation
+vit_model.eval()
+all_predictions_vit = []
+all_true_labels_vit = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_vit:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = vit_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_vit.extend(predicted.tolist())
+        all_true_labels_vit.extend(labels.tolist())
+
+accuracy_vit = accuracy_score(all_true_labels_vit, all_predictions_vit)
+precision_vit = precision_score(all_true_labels_vit, all_predictions_vit, average='weighted')
+recall_vit = recall_score(all_true_labels_vit, all_predictions_vit, average='weighted')
+f1_vit = f1_score(all_true_labels_vit, all_predictions_vit, average='weighted')
+
+cm_vit = confusion_matrix(all_true_labels_vit, all_predictions_vit)
+per_class_accuracy_vit = cm_vit.diagonal() / cm_vit.sum(axis=1)
+
+print("ViT Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_vit:.4f}")
+print(f"Precision: {precision_vit:.4f}")
+print(f"Recall: {recall_vit:.4f}")
+print(f"F1-score: {f1_vit:.4f}\n")
+
+print("ViT Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_vit[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_vit):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_vit, all_predictions_vit, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_vit, all_predictions_vit))
+
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_vit, annot=True, fmt='d', cmap='Purples', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+
+# ============================================================================
+# CNN MODEL ARCHITECTURE
+# ============================================================================
+
+class AudioCNN(nn.Module):
+    def __init__(self, num_classes):
+        super(AudioCNN, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels=1, out_channels=32, kernel_size=(3, 3), padding=(1, 1))
+        self.relu = nn.ReLU()
+        self.pool1 = nn.MaxPool2d(kernel_size=(2, 2), stride=(2, 2))
+        self.conv2 = nn.Conv2d(in_channels=32, out_channels=64, kernel_size=(3, 3), padding=(1, 1))
+        self.pool2 = nn.MaxPool2d(kernel_size=(2, 2), stride=(2, 2))
+        self.conv3 = nn.Conv2d(in_channels=64, out_channels=128, kernel_size=(3, 3), padding=(1, 1))
+        self.pool3 = nn.MaxPool2d(kernel_size=(2, 2), stride=(2, 2))
+
+        # Calculate the size of the flattened features after convolutional and pooling layers
+        dummy_input = torch.randn(1, 1, X_train.shape[1], X_train.shape[2])
+        dummy_output = self.pool3(self.relu(self.conv3(self.pool2(self.relu(self.conv2(self.pool1(self.relu(self.conv1(dummy_input)))))))))
+        flattened_size = dummy_output.view(-1).shape[0]
+
+        self.fc1 = nn.Linear(flattened_size, 128)
+        self.fc2 = nn.Linear(128, num_classes)
+        self.dropout = nn.Dropout(0.5)
+
+    def forward(self, x):
+        x = self.pool1(self.relu(self.conv1(x)))
+        x = self.pool2(self.relu(self.conv2(x)))
+        x = self.pool3(self.relu(self.conv3(x)))
+        x = x.view(x.size(0), -1)
+        x = self.relu(self.fc1(x))
+        x = self.dropout(x)
+        x = self.fc2(x)
+        return x
+
+
+# ============================================================================
+# PREPARE DATA
+# ============================================================================
+
+num_classes = len(y_train.unique())
+
+# Convert NumPy arrays to PyTorch Tensors
+X_train_tensor = torch.tensor(X_train, dtype=torch.float32).unsqueeze(1)
+X_val_tensor = torch.tensor(X_val, dtype=torch.float32).unsqueeze(1)
+X_test_tensor = torch.tensor(X_test, dtype=torch.float32).unsqueeze(1)
+
+# Encode labels to integers
+label_encoder = LabelEncoder()
+y_train_encoded = label_encoder.fit_transform(y_train)
+y_val_encoded = label_encoder.transform(y_val)
+y_test_encoded = label_encoder.transform(y_test)
+
+y_train_tensor = torch.tensor(y_train_encoded, dtype=torch.long)
+y_val_tensor = torch.tensor(y_val_encoded, dtype=torch.long)
+y_test_tensor = torch.tensor(y_test_encoded, dtype=torch.long)
+
+# Create PyTorch Dataset and DataLoader
+class AudioDataset(Dataset):
+    def __init__(self, features, labels):
+        self.features = features
+        self.labels = labels
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx]
+
+
+train_dataset = AudioDataset(X_train_tensor, y_train_tensor)
+val_dataset = AudioDataset(X_val_tensor, y_val_tensor)
+test_dataset = AudioDataset(X_test_tensor, y_test_tensor)
+
+batch_size = 32
+train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
+test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+
+
+# ============================================================================
+# CNN TRAINING
+# ============================================================================
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+model = AudioCNN(num_classes=num_classes).to(device)
+
+criterion = nn.CrossEntropyLoss()
+optimizer = optim.Adam(model.parameters(), lr=0.001)
+
+num_epochs = 20
+train_losses = []
+val_losses = []
+val_accuracies = []
+
+print("Starting CNN model training...")
+for epoch in range(num_epochs):
+    model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer.zero_grad()
+        outputs = model(inputs)
+        loss = criterion(outputs, labels)
+        loss.backward()
+        optimizer.step()
+        running_loss += loss.item() * inputs.size(0)
+
+    epoch_loss = running_loss / len(train_dataset)
+    train_losses.append(epoch_loss)
+
+    model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = model(inputs)
+            loss = criterion(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+
+    epoch_val_loss = running_val_loss / len(val_dataset)
+    val_losses.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies.append(epoch_val_accuracy)
+
+    print(f"Epoch {epoch+1}/{num_epochs}, CNN Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished CNN Training\n")
+
+# Save the trained model
+torch.save(model.state_dict(), 'audio_classification_cnn.pth')
+print("Model state dictionary saved to audio_classification_cnn.pth\n")
+
+
+# ============================================================================
+# CNN EVALUATION
+# ============================================================================
+
+model.eval()
+all_predictions_cnn = []
+all_true_labels_cnn = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_cnn.extend(predicted.tolist())
+        all_true_labels_cnn.extend(labels.tolist())
+
+accuracy_cnn = accuracy_score(all_true_labels_cnn, all_predictions_cnn)
+precision_cnn = precision_score(all_true_labels_cnn, all_predictions_cnn, average='weighted')
+recall_cnn = recall_score(all_true_labels_cnn, all_predictions_cnn, average='weighted')
+f1_cnn = f1_score(all_true_labels_cnn, all_predictions_cnn, average='weighted')
+
+cm_cnn = confusion_matrix(all_true_labels_cnn, all_predictions_cnn)
+per_class_accuracy_cnn = cm_cnn.diagonal() / cm_cnn.sum(axis=1)
+
+print("CNN Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_cnn:.4f}")
+print(f"Precision: {precision_cnn:.4f}")
+print(f"Recall: {recall_cnn:.4f}")
+print(f"F1-score: {f1_cnn:.4f}\n")
+
+print("CNN Per-Class Accuracy:")
+class_labels = label_encoder.classes_
+for idx, class_name in enumerate(class_labels):
+    print(f"{class_name}: {per_class_accuracy_cnn[idx]:.4f}")
+print()
+
+# Classification report for CNN
+print("CNN Classification Report:")
+print(classification_report(all_true_labels_cnn, all_predictions_cnn, target_names=class_labels))
+
+# Visualize Confusion Matrix for CNN
+plt.figure(figsize=(8, 6))
+sns.heatmap(cm_cnn, annot=True, fmt='d', cmap='Blues', xticklabels=class_labels, yticklabels=class_labels)
+plt.xlabel('Predicted Label')
+plt.ylabel('True Label')
+plt.title('CNN Confusion Matrix')
+plt.show()
+
+# Plot per-class accuracy for CNN
+plt.figure(figsize=(10, 5))
+plt.bar(class_labels, per_class_accuracy_cnn, color='skyblue', edgecolor='navy')
+plt.xlabel('Class')
+plt.ylabel('Accuracy')
+plt.title('CNN Per-Class Accuracy')
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.show()
+
+# Plot training and validation curves
+plt.figure(figsize=(14, 4))
+
+plt.subplot(1, 3, 1)
+plt.plot(train_losses, label='Training Loss', marker='o')
+plt.plot(val_losses, label='Validation Loss', marker='s')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.title('CNN Training and Validation Loss')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 2)
+plt.plot(val_accuracies, label='Validation Accuracy', marker='o', color='green')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('CNN Validation Accuracy')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 3)
+plt.plot(range(1, num_epochs + 1), val_accuracies, marker='o', label='Val Accuracy', color='green')
+plt.axhline(y=accuracy_cnn, color='r', linestyle='--', label=f'Test Accuracy: {accuracy_cnn:.4f}')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('CNN Training Progress')
+plt.legend()
+plt.grid(True)
+
+plt.tight_layout()
+plt.show()
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+
+# ============================================================================
+# TRANSFORMER MODEL ARCHITECTURE
+# ============================================================================
+
+class AudioTransformer(nn.Module):
+    def __init__(self, input_dim, model_dim, num_heads, num_layers, num_classes, dropout=0.1):
+        super(AudioTransformer, self).__init__()
+        self.model_dim = model_dim
+
+        # Linear layer to project input features to model_dim
+        self.input_projection = nn.Linear(input_dim, model_dim)
+
+        # Transformer Encoder Layer
+        encoder_layer = nn.TransformerEncoderLayer(d_model=model_dim, nhead=num_heads, dropout=dropout, batch_first=True)
+
+        # Transformer Encoder
+        self.transformer_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+
+        # Classification head
+        self.fc = nn.Linear(model_dim, num_classes)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x shape: (batch_size, sequence_length, input_dim)
+        # Project input features
+        x = self.input_projection(x)  # out shape: (batch_size, sequence_length, model_dim)
+
+        # Pass through Transformer Encoder
+        transformer_output = self.transformer_encoder(x)  # out shape: (batch_size, sequence_length, model_dim)
+
+        # Global Average Pooling over the sequence length
+        pooled_output = torch.mean(transformer_output, dim=1)  # out shape: (batch_size, model_dim)
+
+        # Final classification layer
+        output = self.fc(self.dropout(pooled_output))  # out shape: (batch_size, num_classes)
+        return output
+
+
+# ============================================================================
+# PREPARE DATA
+# ============================================================================
+
+if 'AudioDatasetRNN' not in globals():
+    class AudioDatasetRNN(Dataset):
+        def __init__(self, features, labels):
+            self.features = features
+            self.labels = labels
+
+        def __len__(self):
+            return len(self.labels)
+
+        def __getitem__(self, idx):
+            return self.features[idx], self.labels[idx]
+
+
+train_dataset_transformer = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_transformer = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_transformer = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+batch_size = 32
+train_loader_transformer = DataLoader(train_dataset_transformer, batch_size=batch_size, shuffle=True)
+val_loader_transformer = DataLoader(val_dataset_transformer, batch_size=batch_size, shuffle=False)
+test_loader_transformer = DataLoader(test_dataset_transformer, batch_size=batch_size, shuffle=False)
+
+
+# ============================================================================
+# TRANSFORMER TRAINING
+# ============================================================================
+
+input_dim = X_train_rnn.shape[2]  # n_mfcc
+model_dim = 64
+num_heads = 2
+num_layers = 2
+num_classes = len(y_train.unique())
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+transformer_model = AudioTransformer(input_dim, model_dim, num_heads, num_layers, num_classes).to(device)
+
+criterion_transformer = nn.CrossEntropyLoss()
+optimizer_transformer = optim.Adam(transformer_model.parameters(), lr=0.001)
+
+num_epochs_transformer = 5
+train_losses_transformer = []
+val_losses_transformer = []
+val_accuracies_transformer = []
+
+print("Starting Transformer model training...")
+for epoch in range(num_epochs_transformer):
+    transformer_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_transformer:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_transformer.zero_grad()
+        outputs = transformer_model(inputs)
+        loss = criterion_transformer(outputs, labels)
+        loss.backward()
+        optimizer_transformer.step()
+        running_loss += loss.item() * inputs.size(0)
+
+    epoch_loss = running_loss / len(train_dataset_transformer)
+    train_losses_transformer.append(epoch_loss)
+
+    # Evaluate on validation set
+    transformer_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_transformer:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = transformer_model(inputs)
+            loss = criterion_transformer(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+
+    epoch_val_loss = running_val_loss / len(val_dataset_transformer)
+    val_losses_transformer.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_transformer.append(epoch_val_accuracy)
+
+    print(f"Epoch {epoch+1}/{num_epochs_transformer}, Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished Transformer Training\n")
+
+
+# ============================================================================
+# TRANSFORMER EVALUATION
+# ============================================================================
+
+transformer_model.eval()
+all_predictions_transformer = []
+all_true_labels_transformer = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_transformer:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = transformer_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_transformer.extend(predicted.tolist())
+        all_true_labels_transformer.extend(labels.tolist())
+
+accuracy_transformer = accuracy_score(all_true_labels_transformer, all_predictions_transformer)
+precision_transformer = precision_score(all_true_labels_transformer, all_predictions_transformer, average='weighted')
+recall_transformer = recall_score(all_true_labels_transformer, all_predictions_transformer, average='weighted')
+f1_transformer = f1_score(all_true_labels_transformer, all_predictions_transformer, average='weighted')
+
+cm_transformer = confusion_matrix(all_true_labels_transformer, all_predictions_transformer)
+per_class_accuracy_transformer = cm_transformer.diagonal() / cm_transformer.sum(axis=1)
+
+print("Transformer Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_transformer:.4f}")
+print(f"Precision: {precision_transformer:.4f}")
+print(f"Recall: {recall_transformer:.4f}")
+print(f"F1-score: {f1_transformer:.4f}\n")
+
+print("Transformer Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_transformer[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_transformer):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+# Classification report for Transformer
+print("Transformer Classification Report:")
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_transformer, all_predictions_transformer, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_transformer, all_predictions_transformer))
+
+# Visualize Confusion Matrix for Transformer
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_transformer, annot=True, fmt='d', cmap='Purples', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('Transformer Confusion Matrix')
+    plt.show()
+else:
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_transformer, annot=True, fmt='d', cmap='Purples')
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('Transformer Confusion Matrix')
+    plt.show()
+
+# Plot per-class accuracy for Transformer
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_transformer, color='plum', edgecolor='purple')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('Transformer Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_transformer)), per_class_accuracy_transformer, color='plum', edgecolor='purple')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('Transformer Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+
+# Plot training and validation curves
+plt.figure(figsize=(14, 4))
+plt.subplot(1, 3, 1)
+plt.plot(train_losses_transformer, label='Training Loss', marker='o')
+plt.plot(val_losses_transformer, label='Validation Loss', marker='s')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.title('Transformer Training and Validation Loss')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 2)
+plt.plot(val_accuracies_transformer, label='Validation Accuracy', marker='o', color='green')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('Transformer Validation Accuracy')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 3)
+plt.plot(range(1, num_epochs_transformer + 1), val_accuracies_transformer, marker='o', label='Val Accuracy', color='green')
+plt.axhline(y=accuracy_transformer, color='r', linestyle='--', label=f'Test Accuracy: {accuracy_transformer:.4f}')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('Transformer Training Progress')
+plt.legend()
+plt.grid(True)
+
+plt.tight_layout()
+plt.show()
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+# ============================================================================
+# YOLO TRAINING
+# ============================================================================
+
+yolo_model = AudioYOLO(input_dim=input_dim, num_classes=num_classes).to(device)
+
+criterion_yolo = nn.CrossEntropyLoss()
+optimizer_yolo = optim.Adam(yolo_model.parameters(), lr=0.001)
+
+train_losses_yolo = []
+val_losses_yolo = []
+val_accuracies_yolo = []
+
+print("Starting YOLO model training...")
+for epoch in range(num_epochs):
+    yolo_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_yolo:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_yolo.zero_grad()
+        outputs = yolo_model(inputs)
+        loss = criterion_yolo(outputs, labels)
+        loss.backward()
+        optimizer_yolo.step()
+        running_loss += loss.item() * inputs.size(0)
+    
+    epoch_loss = running_loss / len(train_dataset_yolo)
+    train_losses_yolo.append(epoch_loss)
+    
+    yolo_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_yolo:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = yolo_model(inputs)
+            loss = criterion_yolo(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+    
+    epoch_val_loss = running_val_loss / len(val_dataset_yolo)
+    val_losses_yolo.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_yolo.append(epoch_val_accuracy)
+    
+    print(f"Epoch {epoch+1}/{num_epochs}, YOLO Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished YOLO Training\n")
+
+# YOLO Evaluation
+yolo_model.eval()
+all_predictions_yolo = []
+all_true_labels_yolo = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_yolo:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = yolo_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_yolo.extend(predicted.tolist())
+        all_true_labels_yolo.extend(labels.tolist())
+
+accuracy_yolo = accuracy_score(all_true_labels_yolo, all_predictions_yolo)
+precision_yolo = precision_score(all_true_labels_yolo, all_predictions_yolo, average='weighted')
+recall_yolo = recall_score(all_true_labels_yolo, all_predictions_yolo, average='weighted')
+f1_yolo = f1_score(all_true_labels_yolo, all_predictions_yolo, average='weighted')
+
+cm_yolo = confusion_matrix(all_true_labels_yolo, all_predictions_yolo)
+per_class_accuracy_yolo = cm_yolo.diagonal() / cm_yolo.sum(axis=1)
+
+print("YOLO Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_yolo:.4f}")
+print(f"Precision: {precision_yolo:.4f}")
+print(f"Recall: {recall_yolo:.4f}")
+print(f"F1-score: {f1_yolo:.4f}\n")
+
+print("YOLO Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_yolo[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_yolo):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_yolo, all_predictions_yolo, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_yolo, all_predictions_yolo))
+
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_yolo, annot=True, fmt='d', cmap='Oranges', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('YOLO Confusion Matrix')
+    plt.show()
+
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_yolo, color='moccasin', edgecolor='darkorange')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('YOLO Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_yolo)), per_class_accuracy_yolo, color='moccasin', edgecolor='darkorange')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('YOLO Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+mport torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+
+# ============================================================================
+# RNN/LSTM MODEL ARCHITECTURE
+# ============================================================================
+
+class AudioRNN(nn.Module):
+    def __init__(self, input_size, hidden_size, num_layers, num_classes, dropout=0.5):
+        super(AudioRNN, self).__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=dropout)
+        self.fc = nn.Linear(hidden_size, num_classes)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x shape: (batch_size, sequence_length, input_size)
+        h0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+        c0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+
+        out, _ = self.lstm(x, (h0, c0))
+        out = self.fc(self.dropout(out[:, -1, :]))
+        return out
+
+
+# ============================================================================
+# PREPARE DATA FOR RNN/LSTM
+# ============================================================================
+
+X_train_rnn = X_train.transpose(0, 2, 1)
+X_val_rnn = X_val.transpose(0, 2, 1)
+X_test_rnn = X_test.transpose(0, 2, 1)
+
+X_train_tensor_rnn = torch.tensor(X_train_rnn, dtype=torch.float32)
+X_val_tensor_rnn = torch.tensor(X_val_rnn, dtype=torch.float32)
+X_test_tensor_rnn = torch.tensor(X_test_rnn, dtype=torch.float32)
+
+if 'label_encoder' not in globals():
+    label_encoder = LabelEncoder()
+    y_train_encoded = label_encoder.fit_transform(y_train)
+    y_val_encoded = label_encoder.transform(y_val)
+    y_test_encoded = label_encoder.transform(y_test)
+else:
+    y_train_encoded = label_encoder.transform(y_train)
+    y_val_encoded = label_encoder.transform(y_val)
+    y_test_encoded = label_encoder.transform(y_test)
+
+y_train_tensor_rnn = torch.tensor(y_train_encoded, dtype=torch.long)
+y_val_tensor_rnn = torch.tensor(y_val_encoded, dtype=torch.long)
+y_test_tensor_rnn = torch.tensor(y_test_encoded, dtype=torch.long)
+
+
+# ============================================================================
+# CREATE DATASET AND DATALOADER
+# ============================================================================
+
+class AudioDatasetRNN(Dataset):
+    def __init__(self, features, labels):
+        self.features = features
+        self.labels = labels
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx]
+
+
+train_dataset_rnn = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_rnn = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_rnn = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+batch_size = 32
+train_loader_rnn = DataLoader(train_dataset_rnn, batch_size=batch_size, shuffle=True)
+val_loader_rnn = DataLoader(val_dataset_rnn, batch_size=batch_size, shuffle=False)
+test_loader_rnn = DataLoader(test_dataset_rnn, batch_size=batch_size, shuffle=False)
+
+
+# ============================================================================
+# RNN/LSTM TRAINING
+# ============================================================================
+
+input_size = X_train_rnn.shape[2]
+hidden_size = 128
+num_layers = 2
+num_classes = len(y_train.unique())
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+rnn_model = AudioRNN(input_size, hidden_size, num_layers, num_classes).to(device)
+
+criterion_rnn = nn.CrossEntropyLoss()
+optimizer_rnn = optim.Adam(rnn_model.parameters(), lr=0.001)
+
+num_epochs_rnn = 10
+train_losses_rnn = []
+val_losses_rnn = []
+val_accuracies_rnn = []
+
+print("Starting RNN/LSTM model training...")
+for epoch in range(num_epochs_rnn):
+    rnn_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_rnn:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_rnn.zero_grad()
+        outputs = rnn_model(inputs)
+        loss = criterion_rnn(outputs, labels)
+        loss.backward()
+        optimizer_rnn.step()
+        running_loss += loss.item() * inputs.size(0)
+
+    epoch_loss = running_loss / len(train_dataset_rnn)
+    train_losses_rnn.append(epoch_loss)
+
+    # Evaluate on validation set
+    rnn_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_rnn:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = rnn_model(inputs)
+            loss = criterion_rnn(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+
+    epoch_val_loss = running_val_loss / len(val_dataset_rnn)
+    val_losses_rnn.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_rnn.append(epoch_val_accuracy)
+
+    print(f"Epoch {epoch+1}/{num_epochs_rnn}, RNN Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished RNN/LSTM Training\n")
+
+
+# ============================================================================
+# RNN/LSTM EVALUATION
+# ============================================================================
+
+rnn_model.eval()
+all_predictions_rnn = []
+all_true_labels_rnn = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_rnn:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = rnn_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_rnn.extend(predicted.tolist())
+        all_true_labels_rnn.extend(labels.tolist())
+
+accuracy_rnn = accuracy_score(all_true_labels_rnn, all_predictions_rnn)
+precision_rnn = precision_score(all_true_labels_rnn, all_predictions_rnn, average='weighted')
+recall_rnn = recall_score(all_true_labels_rnn, all_predictions_rnn, average='weighted')
+f1_rnn = f1_score(all_true_labels_rnn, all_predictions_rnn, average='weighted')
+
+cm_rnn = confusion_matrix(all_true_labels_rnn, all_predictions_rnn)
+per_class_accuracy_rnn = cm_rnn.diagonal() / cm_rnn.sum(axis=1)
+
+print("RNN/LSTM Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_rnn:.4f}")
+print(f"Precision: {precision_rnn:.4f}")
+print(f"Recall: {recall_rnn:.4f}")
+print(f"F1-score: {f1_rnn:.4f}\n")
+
+print("RNN/LSTM Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_rnn[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_rnn):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+# Classification report for RNN/LSTM
+print("RNN/LSTM Classification Report:")
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_rnn, all_predictions_rnn, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_rnn, all_predictions_rnn))
+
+# Visualize Confusion Matrix for RNN/LSTM
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_rnn, annot=True, fmt='d', cmap='Blues', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('RNN/LSTM Confusion Matrix')
+    plt.show()
+else:
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_rnn, annot=True, fmt='d', cmap='Blues')
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('RNN/LSTM Confusion Matrix')
+    plt.show()
+
+# Plot per-class accuracy for RNN/LSTM
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_rnn, color='skyblue', edgecolor='navy')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('RNN/LSTM Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_rnn)), per_class_accuracy_rnn, color='skyblue', edgecolor='navy')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('RNN/LSTM Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+
+# Plot training and validation curves
+plt.figure(figsize=(14, 4))
+
+plt.subplot(1, 3, 1)
+plt.plot(train_losses_rnn, label='Training Loss', marker='o')
+plt.plot(val_losses_rnn, label='Validation Loss', marker='s')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.title('RNN/LSTM Training and Validation Loss')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 2)
+plt.plot(val_accuracies_rnn, label='Validation Accuracy', marker='o', color='green')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('RNN/LSTM Validation Accuracy')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 3)
+plt.plot(range(1, num_epochs_rnn + 1), val_accuracies_rnn, marker='o', label='Val Accuracy', color='green')
+plt.axhline(y=accuracy_rnn, color='r', linestyle='--', label=f'Test Accuracy: {accuracy_rnn:.4f}')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('RNN/LSTM Training Progress')
+plt.legend()
+plt.grid(True)
+
+plt.tight_layout()
+plt.show()
+mport torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import Dataset, DataLoader
+from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+
+# ============================================================================
+# RNN/LSTM MODEL ARCHITECTURE
+# ============================================================================
+
+class AudioRNN(nn.Module):
+    def __init__(self, input_size, hidden_size, num_layers, num_classes, dropout=0.5):
+        super(AudioRNN, self).__init__()
+        self.hidden_size = hidden_size
+        self.num_layers = num_layers
+        self.lstm = nn.LSTM(input_size, hidden_size, num_layers, batch_first=True, dropout=dropout)
+        self.fc = nn.Linear(hidden_size, num_classes)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x shape: (batch_size, sequence_length, input_size)
+        h0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+        c0 = torch.zeros(self.num_layers, x.size(0), self.hidden_size).to(x.device)
+
+        out, _ = self.lstm(x, (h0, c0))
+        out = self.fc(self.dropout(out[:, -1, :]))
+        return out
+
+
+# ============================================================================
+# PREPARE DATA FOR RNN/LSTM
+# ============================================================================
+
+X_train_rnn = X_train.transpose(0, 2, 1)
+X_val_rnn = X_val.transpose(0, 2, 1)
+X_test_rnn = X_test.transpose(0, 2, 1)
+
+X_train_tensor_rnn = torch.tensor(X_train_rnn, dtype=torch.float32)
+X_val_tensor_rnn = torch.tensor(X_val_rnn, dtype=torch.float32)
+X_test_tensor_rnn = torch.tensor(X_test_rnn, dtype=torch.float32)
+
+if 'label_encoder' not in globals():
+    label_encoder = LabelEncoder()
+    y_train_encoded = label_encoder.fit_transform(y_train)
+    y_val_encoded = label_encoder.transform(y_val)
+    y_test_encoded = label_encoder.transform(y_test)
+else:
+    y_train_encoded = label_encoder.transform(y_train)
+    y_val_encoded = label_encoder.transform(y_val)
+    y_test_encoded = label_encoder.transform(y_test)
+
+y_train_tensor_rnn = torch.tensor(y_train_encoded, dtype=torch.long)
+y_val_tensor_rnn = torch.tensor(y_val_encoded, dtype=torch.long)
+y_test_tensor_rnn = torch.tensor(y_test_encoded, dtype=torch.long)
+
+
+# ============================================================================
+# CREATE DATASET AND DATALOADER
+# ============================================================================
+
+class AudioDatasetRNN(Dataset):
+    def __init__(self, features, labels):
+        self.features = features
+        self.labels = labels
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        return self.features[idx], self.labels[idx]
+
+
+train_dataset_rnn = AudioDatasetRNN(X_train_tensor_rnn, y_train_tensor_rnn)
+val_dataset_rnn = AudioDatasetRNN(X_val_tensor_rnn, y_val_tensor_rnn)
+test_dataset_rnn = AudioDatasetRNN(X_test_tensor_rnn, y_test_tensor_rnn)
+
+batch_size = 32
+train_loader_rnn = DataLoader(train_dataset_rnn, batch_size=batch_size, shuffle=True)
+val_loader_rnn = DataLoader(val_dataset_rnn, batch_size=batch_size, shuffle=False)
+test_loader_rnn = DataLoader(test_dataset_rnn, batch_size=batch_size, shuffle=False)
+
+
+# ============================================================================
+# RNN/LSTM TRAINING
+# ============================================================================
+
+input_size = X_train_rnn.shape[2]
+hidden_size = 128
+num_layers = 2
+num_classes = len(y_train.unique())
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print(f"Using device: {device}")
+
+rnn_model = AudioRNN(input_size, hidden_size, num_layers, num_classes).to(device)
+
+criterion_rnn = nn.CrossEntropyLoss()
+optimizer_rnn = optim.Adam(rnn_model.parameters(), lr=0.001)
+
+num_epochs_rnn = 10
+train_losses_rnn = []
+val_losses_rnn = []
+val_accuracies_rnn = []
+
+print("Starting RNN/LSTM model training...")
+for epoch in range(num_epochs_rnn):
+    rnn_model.train()
+    running_loss = 0.0
+    for inputs, labels in train_loader_rnn:
+        inputs, labels = inputs.to(device), labels.to(device)
+        optimizer_rnn.zero_grad()
+        outputs = rnn_model(inputs)
+        loss = criterion_rnn(outputs, labels)
+        loss.backward()
+        optimizer_rnn.step()
+        running_loss += loss.item() * inputs.size(0)
+
+    epoch_loss = running_loss / len(train_dataset_rnn)
+    train_losses_rnn.append(epoch_loss)
+
+    # Evaluate on validation set
+    rnn_model.eval()
+    running_val_loss = 0.0
+    correct_predictions = 0
+    total_predictions = 0
+    with torch.no_grad():
+        for inputs, labels in val_loader_rnn:
+            inputs, labels = inputs.to(device), labels.to(device)
+            outputs = rnn_model(inputs)
+            loss = criterion_rnn(outputs, labels)
+            running_val_loss += loss.item() * inputs.size(0)
+            _, predicted = torch.max(outputs.data, 1)
+            total_predictions += labels.size(0)
+            correct_predictions += (predicted == labels).sum().item()
+
+    epoch_val_loss = running_val_loss / len(val_dataset_rnn)
+    val_losses_rnn.append(epoch_val_loss)
+    epoch_val_accuracy = correct_predictions / total_predictions
+    val_accuracies_rnn.append(epoch_val_accuracy)
+
+    print(f"Epoch {epoch+1}/{num_epochs_rnn}, RNN Train Loss: {epoch_loss:.4f}, Val Loss: {epoch_val_loss:.4f}, Val Accuracy: {epoch_val_accuracy:.4f}")
+
+print("Finished RNN/LSTM Training\n")
+
+
+# ============================================================================
+# RNN/LSTM EVALUATION
+# ============================================================================
+
+rnn_model.eval()
+all_predictions_rnn = []
+all_true_labels_rnn = []
+
+with torch.no_grad():
+    for inputs, labels in test_loader_rnn:
+        inputs, labels = inputs.to(device), labels.to(device)
+        outputs = rnn_model(inputs)
+        _, predicted = torch.max(outputs.data, 1)
+        all_predictions_rnn.extend(predicted.tolist())
+        all_true_labels_rnn.extend(labels.tolist())
+
+accuracy_rnn = accuracy_score(all_true_labels_rnn, all_predictions_rnn)
+precision_rnn = precision_score(all_true_labels_rnn, all_predictions_rnn, average='weighted')
+recall_rnn = recall_score(all_true_labels_rnn, all_predictions_rnn, average='weighted')
+f1_rnn = f1_score(all_true_labels_rnn, all_predictions_rnn, average='weighted')
+
+cm_rnn = confusion_matrix(all_true_labels_rnn, all_predictions_rnn)
+per_class_accuracy_rnn = cm_rnn.diagonal() / cm_rnn.sum(axis=1)
+
+print("RNN/LSTM Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_rnn:.4f}")
+print(f"Precision: {precision_rnn:.4f}")
+print(f"Recall: {recall_rnn:.4f}")
+print(f"F1-score: {f1_rnn:.4f}\n")
+
+print("RNN/LSTM Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_rnn[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_rnn):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+# Classification report for RNN/LSTM
+print("RNN/LSTM Classification Report:")
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_rnn, all_predictions_rnn, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_rnn, all_predictions_rnn))
+
+# Visualize Confusion Matrix for RNN/LSTM
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_rnn, annot=True, fmt='d', cmap='Blues', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('RNN/LSTM Confusion Matrix')
+    plt.show()
+else:
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm_rnn, annot=True, fmt='d', cmap='Blues')
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('RNN/LSTM Confusion Matrix')
+    plt.show()
+
+# Plot per-class accuracy for RNN/LSTM
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_rnn, color='skyblue', edgecolor='navy')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('RNN/LSTM Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_rnn)), per_class_accuracy_rnn, color='skyblue', edgecolor='navy')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('RNN/LSTM Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+
+# Plot training and validation curves
+plt.figure(figsize=(14, 4))
+
+plt.subplot(1, 3, 1)
+plt.plot(train_losses_rnn, label='Training Loss', marker='o')
+plt.plot(val_losses_rnn, label='Validation Loss', marker='s')
+plt.xlabel('Epoch')
+plt.ylabel('Loss')
+plt.title('RNN/LSTM Training and Validation Loss')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 2)
+plt.plot(val_accuracies_rnn, label='Validation Accuracy', marker='o', color='green')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('RNN/LSTM Validation Accuracy')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 3, 3)
+plt.plot(range(1, num_epochs_rnn + 1), val_accuracies_rnn, marker='o', label='Val Accuracy', color='green')
+plt.axhline(y=accuracy_rnn, color='r', linestyle='--', label=f'Test Accuracy: {accuracy_rnn:.4f}')
+plt.xlabel('Epoch')
+plt.ylabel('Accuracy')
+plt.title('RNN/LSTM Training Progress')
+plt.legend()
+plt.grid(True)
+
+plt.tight_layout()
+plt.show()
+from sklearn.mixture import GaussianMixture
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+from sklearn.decomposition import PCA
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+
+# ============================================================================
+# PCA DIMENSIONALITY REDUCTION
+# ============================================================================
+
+n_components_pca = 128
+pca = PCA(n_components=n_components_pca, random_state=42)
+
+X_train_pca = pca.fit_transform(X_train_flat)
+X_val_pca = pca.transform(X_val_flat)
+X_test_pca = pca.transform(X_test_flat)
+
+print(f"Shape of X_train after PCA: {X_train_pca.shape}")
+print(f"Shape of X_val after PCA: {X_val_pca.shape}")
+print(f"Shape of X_test after PCA: {X_test_pca.shape}")
+print(f"Explained variance ratio: {sum(pca.explained_variance_ratio_):.4f}\n")
+
+
+# ============================================================================
+# GMM TRAINING (ONE MODEL PER CLASS)
+# ============================================================================
+
+gmm_models = {}
+unique_classes = y_train.unique()
+
+print("Starting GMM model training for each class on PCA-reduced data...")
+for class_name in unique_classes:
+    X_train_class_pca = X_train_pca[y_train == class_name]
+    
+    gmm = GaussianMixture(n_components=1, covariance_type='diag', random_state=42, reg_covar=1e-6)
+    gmm.fit(X_train_class_pca)
+    
+    gmm_models[class_name] = gmm
+    print(f"Trained GMM for class: {class_name}")
+
+print("Finished GMM Training for all classes.\n")
+
+
+# ============================================================================
+# GMM VALIDATION EVALUATION
+# ============================================================================
+
+print("Evaluating GMM models on the PCA-reduced validation set...")
+all_predictions_gmm_val = []
+all_true_labels_gmm_val = []
+
+for i in range(X_val_pca.shape[0]):
+    test_sample_pca = X_val_pca[i].reshape(1, -1)
+    true_label = y_val.iloc[i]
+    
+    likelihoods = {}
+    for class_name, gmm in gmm_models.items():
+        likelihoods[class_name] = gmm.score(test_sample_pca)
+    
+    predicted_class = max(likelihoods, key=likelihoods.get)
+    
+    all_predictions_gmm_val.append(predicted_class)
+    all_true_labels_gmm_val.append(true_label)
+
+print("Finished GMM validation evaluation.\n")
+
+
+# ============================================================================
+# GMM TEST EVALUATION
+# ============================================================================
+
+print("Evaluating GMM models on the PCA-reduced test set...")
+all_predictions_gmm = []
+all_true_labels_gmm = []
+
+for i in range(X_test_pca.shape[0]):
+    test_sample_pca = X_test_pca[i].reshape(1, -1)
+    true_label = y_test.iloc[i]
+    
+    likelihoods = {}
+    for class_name, gmm in gmm_models.items():
+        likelihoods[class_name] = gmm.score(test_sample_pca)
+    
+    predicted_class = max(likelihoods, key=likelihoods.get)
+    
+    all_predictions_gmm.append(predicted_class)
+    all_true_labels_gmm.append(true_label)
+
+print("Finished GMM evaluation.\n")
+
+all_predictions_gmm = np.array(all_predictions_gmm)
+all_true_labels_gmm = np.array(all_true_labels_gmm)
+
+
+# ============================================================================
+# GMM EVALUATION METRICS
+# ============================================================================
+
+accuracy_gmm = accuracy_score(all_true_labels_gmm, all_predictions_gmm)
+precision_gmm = precision_score(all_true_labels_gmm, all_predictions_gmm, average='weighted')
+recall_gmm = recall_score(all_true_labels_gmm, all_predictions_gmm, average='weighted')
+f1_gmm = f1_score(all_true_labels_gmm, all_predictions_gmm, average='weighted')
+
+cm_gmm = confusion_matrix(all_true_labels_gmm, all_predictions_gmm)
+per_class_accuracy_gmm = cm_gmm.diagonal() / cm_gmm.sum(axis=1)
+
+print("GMM Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_gmm:.4f}")
+print(f"Precision: {precision_gmm:.4f}")
+print(f"Recall: {recall_gmm:.4f}")
+print(f"F1-score: {f1_gmm:.4f}\n")
+
+print("GMM Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_gmm[idx]:.4f}")
+else:
+    for idx, acc in enumerate(per_class_accuracy_gmm):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+# Classification report for GMM
+print("GMM Classification Report:")
+if 'label_encoder' in globals():
+    print(classification_report(all_true_labels_gmm, all_predictions_gmm, target_names=class_labels))
+else:
+    print(classification_report(all_true_labels_gmm, all_predictions_gmm))
+
+
+# ============================================================================
+# GMM VISUALIZATION
+# ============================================================================
+
+# Visualize Confusion Matrix for GMM
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    plt.figure(figsize=(10, 8))
+    sns.heatmap(cm_gmm, annot=True, fmt='d', cmap='Greens', xticklabels=class_labels, yticklabels=class_labels)
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('GMM Confusion Matrix (PCA Reduced Features, 1 Component)')
+    plt.tight_layout()
+    plt.show()
+else:
+    plt.figure(figsize=(10, 8))
+    sns.heatmap(cm_gmm, annot=True, fmt='d', cmap='Greens')
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.title('GMM Confusion Matrix (PCA Reduced Features, 1 Component)')
+    plt.tight_layout()
+    plt.show()
+
+# Plot per-class accuracy for GMM
+plt.figure(figsize=(10, 5))
+if 'label_encoder' in globals():
+    plt.bar(class_labels, per_class_accuracy_gmm, color='lightgreen', edgecolor='darkgreen')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('GMM Per-Class Accuracy')
+    plt.xticks(rotation=45)
+else:
+    plt.bar(range(len(per_class_accuracy_gmm)), per_class_accuracy_gmm, color='lightgreen', edgecolor='darkgreen')
+    plt.xlabel('Class')
+    plt.ylabel('Accuracy')
+    plt.title('GMM Per-Class Accuracy')
+
+plt.tight_layout()
+plt.show()
+
+# Plot PCA variance explained
+plt.figure(figsize=(10, 5))
+cumsum_variance = np.cumsum(pca.explained_variance_ratio_)
+plt.plot(cumsum_variance, linewidth=2, color='darkblue')
+plt.axhline(y=0.95, color='r', linestyle='--', label='95% Variance')
+plt.xlabel('Number of Components')
+plt.ylabel('Cumulative Explained Variance Ratio')
+plt.title('PCA Variance Explained')
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+# Validation accuracy tracking
+plt.figure(figsize=(10, 5))
+accuracy_gmm_val = accuracy_score(all_true_labels_gmm_val, all_predictions_gmm_val)
+precisions_by_class = []
+recalls_by_class = []
+
+for class_name in class_labels:
+    class_mask = np.array(all_true_labels_gmm_val) == class_name
+    if class_mask.sum() > 0:
+        class_precision = precision_score(
+            np.array(all_true_labels_gmm_val) == class_name,
+            np.array(all_predictions_gmm_val) == class_name,
+            average='binary'
+        )
+        class_recall = recall_score(
+            np.array(all_true_labels_gmm_val) == class_name,
+            np.array(all_predictions_gmm_val) == class_name,
+            average='binary'
+        )
+        precisions_by_class.append(class_precision)
+        recalls_by_class.append(class_recall)
+
+print(f"\nGMM Validation Accuracy: {accuracy_gmm_val:.4f}")
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, confusion_matrix, classification_report
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+
+
+# ============================================================================
+# RANDOM FOREST MODEL TRAINING
+# ============================================================================
+
+print("Starting Random Forest model training...")
+rf_model = RandomForestClassifier(n_estimators=100, max_depth=20, random_state=42, n_jobs=-1)
+rf_model.fit(X_train_flat, y_train)
+print("Finished Random Forest Training\n")
+
+
+# ============================================================================
+# RANDOM FOREST EVALUATION
+# ============================================================================
+
+print("Evaluating Random Forest model on test set...")
+predictions_rf = rf_model.predict(X_test_flat)
+
+accuracy_rf = accuracy_score(y_test, predictions_rf)
+precision_rf = precision_score(y_test, predictions_rf, average='weighted')
+recall_rf = recall_score(y_test, predictions_rf, average='weighted')
+f1_rf = f1_score(y_test, predictions_rf, average='weighted')
+
+cm_rf = confusion_matrix(y_test, predictions_rf)
+per_class_accuracy_rf = cm_rf.diagonal() / cm_rf.sum(axis=1)
+
+print("Random Forest Model Evaluation Metrics:")
+print(f"Accuracy: {accuracy_rf:.4f}")
+print(f"Precision: {precision_rf:.4f}")
+print(f"Recall: {recall_rf:.4f}")
+print(f"F1-score: {f1_rf:.4f}\n")
+
+print("Random Forest Per-Class Accuracy:")
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+    for idx, class_name in enumerate(class_labels):
+        print(f"{class_name}: {per_class_accuracy_rf[idx]:.4f}")
+else:
+    class_labels = sorted(y_test.unique())
+    for idx, acc in enumerate(per_class_accuracy_rf):
+        print(f"Class {idx}: {acc:.4f}")
+print()
+
+# Classification report for Random Forest
+print("Random Forest Classification Report:")
+if 'label_encoder' in globals():
+    print(classification_report(y_test, predictions_rf, target_names=class_labels))
+else:
+    print(classification_report(y_test, predictions_rf))
+
+
+# ============================================================================
+# RANDOM FOREST VISUALIZATION
+# ============================================================================
+
+# Visualize Confusion Matrix for Random Forest
+if 'label_encoder' in globals():
+    class_labels = label_encoder.classes_
+else:
+    class_labels = sorted(y_test.unique())
+
+plt.figure(figsize=(10, 8))
+sns.heatmap(cm_rf, annot=True, fmt='d', cmap='Blues', xticklabels=class_labels, yticklabels=class_labels)
+plt.xlabel('Predicted Label')
+plt.ylabel('True Label')
+plt.title('Random Forest Confusion Matrix')
+plt.tight_layout()
+plt.show()
+
+# Plot per-class accuracy for Random Forest
+plt.figure(figsize=(10, 5))
+plt.bar(class_labels, per_class_accuracy_rf, color='salmon', edgecolor='darkred')
+plt.xlabel('Class')
+plt.ylabel('Accuracy')
+plt.title('Random Forest Per-Class Accuracy')
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.show()
+
+# Feature importance plot
+plt.figure(figsize=(12, 6))
+feature_importance = rf_model.feature_importances_
+top_n = 20
+top_indices = np.argsort(feature_importance)[-top_n:]
+top_features = [f"Feature {i}" for i in top_indices]
+top_importance = feature_importance[top_indices]
+
+plt.barh(range(len(top_features)), top_importance, color='steelblue', edgecolor='navy')
+plt.yticks(range(len(top_features)), top_features)
+plt.xlabel('Importance')
+plt.title(f'Random Forest Top {top_n} Feature Importance')
+plt.tight_layout()
+plt.show()
+
+print(f"\nTop {top_n} Feature Importances:")
+for i, (idx, importance) in enumerate(zip(top_indices, top_importance)):
+    print(f"{i+1}. Feature {idx}: {importance:.6f}")
+import matplotlib.pyplot as plt
+import numpy as np
+
+
+# ============================================================================
+# PLOT 1: ACCURACY VS EPOCHS (5 MODELS)
+# ============================================================================
+
+fig, ax = plt.subplots(figsize=(12, 7))
+
+# Define epochs for each model
+epochs_resnet = range(1, len(val_accuracies_resnet) + 1)
+epochs_efficientnet = range(1, len(val_accuracies_efficientnet) + 1)
+epochs_yolo = range(1, len(val_accuracies_yolo) + 1)
+epochs_cnn = range(1, len(val_accuracies) + 1)
+epochs_transformer = range(1, len(val_accuracies_transformer) + 1)
+
+# Convert accuracies to percentages
+acc_resnet_pct = np.array(val_accuracies_resnet) * 100
+acc_efficientnet_pct = np.array(val_accuracies_efficientnet) * 100
+acc_yolo_pct = np.array(val_accuracies_yolo) * 100
+acc_cnn_pct = np.array(val_accuracies) * 100
+acc_transformer_pct = np.array(val_accuracies_transformer) * 100
+
+# Plot lines for each model
+ax.plot(epochs_resnet, acc_resnet_pct, 'o-', linewidth=2.5, markersize=8, 
+        label='ResNet', color='#1f77b4')
+ax.plot(epochs_efficientnet, acc_efficientnet_pct, 's-', linewidth=2.5, markersize=8, 
+        label='EfficientNet', color='#ff7f0e')
+ax.plot(epochs_yolo, acc_yolo_pct, 'd-', linewidth=2.5, markersize=8, 
+        label='YOLO', color='#d62728')
+ax.plot(epochs_cnn, acc_cnn_pct, '*-', linewidth=3, markersize=12, 
+        label='CNN', color='#9467bd')
+ax.plot(epochs_transformer, acc_transformer_pct, 'P-', linewidth=2.5, markersize=8, 
+        label='Transformer', color='#8c564b')
+
+# Customize the plot
+ax.set_xlabel('Epochs', fontsize=13, fontweight='bold')
+ax.set_ylabel('Accuracy (%)', fontsize=13, fontweight='bold')
+ax.set_title('Model Accuracy vs Training Epochs', fontsize=15, fontweight='bold', pad=20)
+ax.legend(fontsize=11, loc='lower right', framealpha=0.95)
+ax.grid(True, alpha=0.3, linestyle='-', linewidth=0.7)
+ax.set_ylim([50, 102])
+
+# Add horizontal gridlines at 10% intervals
+for i in range(60, 101, 10):
+    ax.axhline(y=i, color='gray', linestyle='--', alpha=0.2, linewidth=0.8)
+
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================================
+# PLOT 2: MULTI-SUBPLOT VERSION (INDIVIDUAL CONVERGENCE)
+# ============================================================================
+
+fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+axes = axes.flatten()
+
+models_data = [
+    (epochs_resnet, acc_resnet_pct, 'ResNet', '#1f77b4', 'o-'),
+    (epochs_efficientnet, acc_efficientnet_pct, 'EfficientNet', '#ff7f0e', 's-'),
+    (epochs_yolo, acc_yolo_pct, 'YOLO', '#d62728', 'd-'),
+    (epochs_cnn, acc_cnn_pct, 'CNN', '#9467bd', '*-'),
+    (epochs_transformer, acc_transformer_pct, 'Transformer', '#8c564b', 'P-'),
+]
+
+for idx, (epochs, accuracies, model_name, color, marker) in enumerate(models_data):
+    ax = axes[idx]
+    ax.plot(epochs, accuracies, marker, linewidth=2.5, markersize=8, color=color)
+    ax.set_xlabel('Epochs', fontsize=11, fontweight='bold')
+    ax.set_ylabel('Accuracy (%)', fontsize=11, fontweight='bold')
+    ax.set_title(f'{model_name}', fontsize=12, fontweight='bold')
+    ax.grid(True, alpha=0.3)
+    ax.set_ylim([50, 102])
+    
+    # Add final accuracy annotation
+    final_acc = accuracies[-1]
+    ax.text(0.98, 0.05, f'Final: {final_acc:.1f}%', 
+            transform=ax.transAxes, fontsize=10, fontweight='bold',
+            ha='right', va='bottom',
+            bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.8))
+
+# Hide the last subplot
+axes[-1].axis('off')
+
+plt.suptitle('Accuracy vs Epochs - Individual Model Convergence', fontsize=16, fontweight='bold', y=0.995)
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================================
+# PLOT 3: ALL MODELS WITH TEST ACCURACY LINE
+# ============================================================================
+
+fig, ax = plt.subplots(figsize=(14, 8))
+
+# Plot training curves
+ax.plot(epochs_resnet, acc_resnet_pct, 'o-', linewidth=3, markersize=9, 
+        label='ResNet (Val)', color='#1f77b4')
+ax.axhline(y=accuracy_resnet*100, color='#1f77b4', linestyle='--', linewidth=1.5, alpha=0.6)
+
+ax.plot(epochs_efficientnet, acc_efficientnet_pct, 's-', linewidth=3, markersize=9, 
+        label='EfficientNet (Val)', color='#ff7f0e')
+ax.axhline(y=accuracy_efficientnet*100, color='#ff7f0e', linestyle='--', linewidth=1.5, alpha=0.6)
+
+ax.plot(epochs_yolo, acc_yolo_pct, 'd-', linewidth=3, markersize=9, 
+        label='YOLO (Val)', color='#d62728')
+ax.axhline(y=accuracy_yolo*100, color='#d62728', linestyle='--', linewidth=1.5, alpha=0.6)
+
+ax.plot(epochs_cnn, acc_cnn_pct, '*-', linewidth=3.5, markersize=15, 
+        label='CNN (Val)', color='#9467bd')
+ax.axhline(y=accuracy_cnn*100, color='#9467bd', linestyle='--', linewidth=1.5, alpha=0.6)
+
+ax.plot(epochs_transformer, acc_transformer_pct, 'P-', linewidth=3, markersize=9, 
+        label='Transformer (Val)', color='#8c564b')
+ax.axhline(y=accuracy_transformer*100, color='#8c564b', linestyle='--', linewidth=1.5, alpha=0.6)
+
+# Customize
+ax.set_xlabel('Epochs', fontsize=14, fontweight='bold')
+ax.set_ylabel('Accuracy (%)', fontsize=14, fontweight='bold')
+ax.set_title('Validation Accuracy vs Epochs (Dashed lines = Test Accuracy)', fontsize=15, fontweight='bold', pad=20)
+ax.legend(fontsize=11, loc='lower right', framealpha=0.97, edgecolor='black', fancybox=True)
+ax.grid(True, alpha=0.4, linestyle='-', linewidth=0.8)
+ax.set_ylim([50, 102])
+
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================================
+# PRINT CONVERGENCE SUMMARY
+# ============================================================================
+
+print("\n" + "="*100)
+print("ACCURACY VS EPOCHS - CONVERGENCE SUMMARY (5 MODELS)")
+print("="*100)
+
+models_summary = {
+    'ResNet': (epochs_resnet, acc_resnet_pct, accuracy_resnet * 100),
+    'EfficientNet': (epochs_efficientnet, acc_efficientnet_pct, accuracy_efficientnet * 100),
+    'YOLO': (epochs_yolo, acc_yolo_pct, accuracy_yolo * 100),
+    'CNN': (epochs_cnn, acc_cnn_pct, accuracy_cnn * 100),
+    'Transformer': (epochs_transformer, acc_transformer_pct, accuracy_transformer * 100),
+}
+
+print(f"\n{'Model':<15} {'Epochs':<10} {'Start Acc':<12} {'Final Acc':<12} {'Improvement':<15} {'Test Acc':<12}")
+print("-" * 100)
+
+for model_name, (epochs, accuracies, test_acc) in models_summary.items():
+    num_epochs = len(list(epochs))
+    start_acc = accuracies[0]
+    final_acc = accuracies[-1]
+    improvement = final_acc - start_acc
+    
+    print(f"{model_name:<15} {num_epochs:<10} {start_acc:<12.2f}% {final_acc:<12.2f}% {improvement:<15.2f}% {test_acc:<12.2f}%")
+
+print("=" * 100)
+
+# Convergence insights
+print("\n📊 CONVERGENCE INSIGHTS:")
+print("-" * 100)
+
+for model_name, (epochs, accuracies, test_acc) in models_summary.items():
+    start_acc = accuracies[0]
+    final_acc = accuracies[-1]
+    improvement = final_acc - start_acc
+    
+    # Find epochs to reach 90% and 95%
+    acc_90 = next((i for i, acc in enumerate(accuracies, 1) if acc >= 90), None)
+    acc_95 = next((i for i, acc in enumerate(accuracies, 1) if acc >= 95), None)
+    
+    print(f"\n{model_name}:")
+    print(f"  Total Improvement: {improvement:.2f}%")
+    print(f"  Epochs to 90%: {acc_90 if acc_90 else 'Did not reach'}")
+    print(f"  Epochs to 95%: {acc_95 if acc_95 else 'Did not reach'}")
+    print(f"  Final Val Accuracy: {final_acc:.2f}%")
+    print(f"  Test Accuracy: {test_acc:.2f}%")
+
+print("\n" + "=" * 100)
+
+# Best model analysis
+best_models = {}
+for model_name, (epochs, accuracies, test_acc) in models_summary.items():
+    best_models[model_name] = accuracies[-1]
+
+best_model = max(best_models, key=best_models.get)
+print(f"\n🏆 BEST MODEL: {best_model} with {best_models[best_model]:.2f}% final validation accuracy")
+print("=" * 100)
+mport matplotlib.pyplot as plt
+import numpy as np
+
+
+# ============================================================================
+# GROUPED BAR CHART WITH VALUE LABELS (EXACT STYLE FROM YOUR IMAGE)
+# ============================================================================
+
+fig, ax = plt.subplots(figsize=(14, 7))
+
+# Model names and metrics data
+models = ['ResNet', 'EfficientNet', 'YOLO', 'CNN', 'Transformer']
+metrics = ['Accuracy', 'Precision', 'Recall', 'F1-score']
+
+# Your data
+accuracy_vals = [accuracy_resnet, accuracy_efficientnet, accuracy_yolo, accuracy_cnn, accuracy_transformer]
+precision_vals = [precision_resnet, precision_efficientnet, precision_yolo, precision_cnn, precision_transformer]
+recall_vals = [recall_resnet, recall_efficientnet, recall_yolo, recall_cnn, recall_transformer]
+f1_vals = [f1_resnet, f1_efficientnet, f1_yolo, f1_cnn, f1_transformer]
+
+# Set the width of bars and positions
+x = np.arange(len(models))
+width = 0.2
+
+# Create bars for each metric
+bars1 = ax.bar(x - 1.5*width, accuracy_vals, width, label='Accuracy', color='#1f77b4', edgecolor='black', linewidth=1.2)
+bars2 = ax.bar(x - 0.5*width, precision_vals, width, label='Precision', color='#ff7f0e', edgecolor='black', linewidth=1.2)
+bars3 = ax.bar(x + 0.5*width, recall_vals, width, label='Recall', color='#2ca02c', edgecolor='black', linewidth=1.2)
+bars4 = ax.bar(x + 1.5*width, f1_vals, width, label='F1-score', color='#d62728', edgecolor='black', linewidth=1.2)
+
+# Function to add value labels on top of bars
+def add_value_labels(bars):
+    for bar in bars:
+        height = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width()/2., height,
+                f'{height:.2f}',
+                ha='center', va='bottom', fontsize=10, fontweight='bold')
+
+# Add labels to all bars
+add_value_labels(bars1)
+add_value_labels(bars2)
+add_value_labels(bars3)
+add_value_labels(bars4)
+
+# Customize the plot
+ax.set_xlabel('Model', fontsize=13, fontweight='bold')
+ax.set_ylabel('Score', fontsize=13, fontweight='bold')
+ax.set_title('Model Performance Comparison (5 Models)', fontsize=16, fontweight='bold', pad=20)
+ax.set_xticks(x)
+ax.set_xticklabels(models, fontsize=12)
+ax.legend(title='Metrics', fontsize=11, title_fontsize=12, loc='lower right')
+ax.set_ylim(0, 1.08)
+ax.grid(axis='y', linestyle='--', alpha=0.3, linewidth=0.7)
+
+# Add horizontal lines for reference
+ax.axhline(y=0.8, color='gray', linestyle='--', alpha=0.2, linewidth=0.8)
+ax.axhline(y=0.9, color='gray', linestyle='--', alpha=0.2, linewidth=0.8)
+
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================================
+# ALTERNATIVE: WITHOUT VALUE LABELS (CLEANER LOOK)
+# ============================================================================
+
+fig, ax = plt.subplots(figsize=(14, 7))
+
+# Set the width of bars and positions
+x = np.arange(len(models))
+width = 0.2
+
+# Create bars
+bars1 = ax.bar(x - 1.5*width, accuracy_vals, width, label='Accuracy', color='#1f77b4', edgecolor='black', linewidth=1.2)
+bars2 = ax.bar(x - 0.5*width, precision_vals, width, label='Precision', color='#ff7f0e', edgecolor='black', linewidth=1.2)
+bars3 = ax.bar(x + 0.5*width, recall_vals, width, label='Recall', color='#2ca02c', edgecolor='black', linewidth=1.2)
+bars4 = ax.bar(x + 1.5*width, f1_vals, width, label='F1-score', color='#d62728', edgecolor='black', linewidth=1.2)
+
+# Customize
+ax.set_xlabel('Model', fontsize=13, fontweight='bold')
+ax.set_ylabel('Score', fontsize=13, fontweight='bold')
+ax.set_title('Model Performance Comparison (5 Models)', fontsize=16, fontweight='bold', pad=20)
+ax.set_xticks(x)
+ax.set_xticklabels(models, fontsize=12)
+ax.legend(title='Metrics', fontsize=11, title_fontsize=12, loc='lower right')
+ax.set_ylim(0, 1.05)
+ax.grid(axis='y', linestyle='--', alpha=0.3, linewidth=0.7)
+
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================================
+# PRINT PERFORMANCE TABLE
+# ============================================================================
+
+print("\n" + "="*90)
+print("MODEL PERFORMANCE COMPARISON - 5 MODELS")
+print("="*90)
+print(f"\n{'Model':<15} {'Accuracy':<15} {'Precision':<15} {'Recall':<15} {'F1-score':<15}")
+print("-"*90)
+
+for i, model in enumerate(models):
+    print(f"{model:<15} {accuracy_vals[i]:<15.4f} {precision_vals[i]:<15.4f} {recall_vals[i]:<15.4f} {f1_vals[i]:<15.4f}")
+
+print("="*90)
+
+# Best scores
+print(f"\n{'Metric':<15} {'Best Model':<20} {'Score':<10}")
+print("-"*50)
+print(f"{'Accuracy':<15} {models[np.argmax(accuracy_vals)]:<20} {max(accuracy_vals):.4f}")
+print(f"{'Precision':<15} {models[np.argmax(precision_vals)]:<20} {max(precision_vals):.4f}")
+print(f"{'Recall':<15} {models[np.argmax(recall_vals)]:<20} {max(recall_vals):.4f}")
+print(f"{'F1-score':<15} {models[np.argmax(f1_vals)]:<20} {max(f1_vals):.4f}")
+print("="*90)
